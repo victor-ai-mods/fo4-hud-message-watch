@@ -40,6 +40,7 @@ namespace HMW
 		constexpr std::size_t   kKeepSessions = 30;
 		constexpr std::uint32_t kStuckQueued = 15;   // s: a message waits and nothing changes
 		constexpr std::uint32_t kStuckShown = 40;    // s: the shown messages stay the same (they fade in ~5 s)
+		constexpr std::uint32_t kStuckBlocked = 3;   // s: CanAddMessage false with nothing shown (never normal)
 		constexpr std::uint32_t kFollowUp = 20;      // s of full snapshots after the dump
 		constexpr auto          kDumpPause = 5min;   // at most one stuck file per 5 minutes
 
@@ -134,6 +135,7 @@ namespace HMW
 			std::string                           lastLine;
 			std::string                           lastKey;
 			std::uint32_t                         unchanged{ 0 };
+			std::uint32_t                         blocked{ 0 };
 			std::uint32_t                         followUp{ 0 };
 			bool                                  dumped{ false };
 			std::chrono::steady_clock::time_point lastDump{};
@@ -268,6 +270,7 @@ namespace HMW
 			std::string detail;
 			bool        queued{ false };
 			bool        shown{ false };
+			bool        blocked{ false };  // CanAddMessage false, nothing shown, nothing waiting in AS
 		};
 
 		AsState ReadMovie(RE::IMenu* a_hud)
@@ -319,6 +322,7 @@ namespace HMW
 				shift = std::format("{}{}"sv, last + 4u - prev, prev > last + 4u ? " WRAP" : "");
 			}
 			state.shown = !items.empty();
+			state.blocked = Member(messages, "CanAddMessage") == "false" && items.empty() && !state.queued;
 			state.line = std::format("as arr {} shown {} add {} anim {} fadingOut {} shift {} [{}]"sv, queued, Member(messages, "ShownCount"),
 				Member(messages, "CanAddMessage"), Member(messages, "bAnimating"), Member(messages, "fadingOutMessage"), shift, shownTexts);
 			state.key = std::format("{}|{}"sv, queued, shownTexts);
@@ -359,6 +363,7 @@ namespace HMW
 			}
 			std::uint32_t count = 0;
 			std::string   texts;
+			std::string   head;
 			if (const TryLock locker(LockAt(model, 0x138)); !locker) {
 				texts = "busy";
 			} else {
@@ -368,6 +373,9 @@ namespace HMW
 				auto page = At<const std::byte*>(model, 0x100);
 				auto item = At<const std::byte*>(model, 0x128);
 				for (std::uint32_t i = 0; i < count && i < 12 && page && item; ++i) {
+					if (i == 0) {
+						head = StringAt(item, 0);
+					}
 					texts += std::format("{}'{}'"sv, texts.empty() ? "" : ", ", StringAt(item, 0));
 					item += 0x18;
 					if (item >= page + 0xC0) {
@@ -380,7 +388,7 @@ namespace HMW
 			state.line = std::format("model queue {} next {} vaultBoy {} featured {} hasMessages {} modes {} throttled {} [{}]"sv, count,
 				Optional(model, 0x58, 0x59), vaultBoy, Optional(model, 0xB0, 0xB1), Optional(model, 0x98, 0x99), At<bool>(model, 0x15C),
 				At<std::uint32_t>(model, 0xF0), texts);
-			state.key = std::format("{}|{}"sv, count, texts);
+			state.key = head;  // the queue moves when its head changes; new messages at the tail are no progress
 			return state;
 		}
 
@@ -421,7 +429,8 @@ namespace HMW
 
 		bool PausesHud(std::string_view a_menu)
 		{
-			static constexpr std::array overlays{ "HUDMenu"sv, "CursorMenu"sv, "FaderMenu"sv, "DialogueMenu"sv, "PowerArmorHUDMenu"sv };
+			static constexpr std::array overlays{ "HUDMenu"sv, "CursorMenu"sv, "FaderMenu"sv, "DialogueMenu"sv, "PowerArmorHUDMenu"sv,
+				"ScopeMenu"sv };
 			return std::ranges::find(overlays, a_menu) == overlays.end() && a_menu.find("HUD"sv) == std::string_view::npos;
 		}
 
@@ -508,13 +517,17 @@ namespace HMW
 			} else if (!paused) {
 				++g.unchanged;
 			}
-			const bool stuck = (queued && g.unchanged >= kStuckQueued) || (movie.shown && g.unchanged >= kStuckShown);
+			g.blocked = movie.blocked ? g.blocked + 1 : 0;
+			const bool stuck = (queued && g.unchanged >= kStuckQueued) || (movie.shown && g.unchanged >= kStuckShown) ||
+			                   g.blocked >= kStuckBlocked;
 			const auto now = std::chrono::steady_clock::now();
 			if (stuck && !g.dumped && g.followUp == 0 && (g.lastDump == std::chrono::steady_clock::time_point{} || now - g.lastDump >= kDumpPause)) {
 				g.dumped = true;
 				g.lastDump = now;
 				g.followUp = kFollowUp;
-				OpenStuckFile(g, std::format("{} s without change, {}"sv, g.unchanged, queued ? "a message is waiting" : "the same messages stay shown"));
+				OpenStuckFile(g, g.blocked >= kStuckBlocked ?
+				                     std::format("{} s CanAddMessage false with nothing shown"sv, g.blocked) :
+				                     std::format("{} s without change, {}"sv, g.unchanged, queued ? "a message is waiting" : "the same messages stay shown"));
 			}
 
 			g.snapshots.push_back(std::move(snapshot));
